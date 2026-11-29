@@ -44,7 +44,7 @@ async function requestJson(fetch, url, service, options) {
   return response.json().catch(() => { throw new Error(`${service}: некорректный JSON.`) })
 }
 
-function prices(overview, quote) {
+function priceRows(overview, quote, label) {
   const core = overview?.core
   if (typeof core?.primary !== 'string' || !core.primary || !Array.isArray(overview.lines) || !overview.lines.length) {
     throw new Error('poe.ninja: отсутствует обзор цен.')
@@ -64,7 +64,7 @@ function prices(overview, quote) {
     throw new Error('poe.ninja: отсутствует курс Divine, Chaos или Exalted.')
   }
 
-  const rows = currencies.flatMap(([id, name]) => {
+  const crafting = currencies.flatMap(([id, name]) => {
     const price = values.get(id)
     if (!isPrice(price)) return []
     const inDivine = price * divine
@@ -72,15 +72,25 @@ function prices(overview, quote) {
     const formatted = inDivine >= 1 ? quote(inDivine, 'divine')
       : inChaos >= 1 ? quote(inChaos, 'chaos')
         : quote(price * exalted, 'exalted')
-    return [`${name} · **${formatted}**`]
+    return [{ price, text: `${name} · **${formatted}**` }]
   })
-  return {
-    divineInExalted: exalted / divine,
-    divineInChaos: chaos / divine,
-    chaosInExalted: exalted / chaos,
-    mirrorInDivine: values.get('mirror') * divine,
-    rows,
+  const rows = [
+    {
+      price: 1 / divine,
+      text: `**1 ${label('divine', 'Divine Orb')} ≈ ${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**`,
+    },
+    {
+      price: 1 / chaos,
+      text: `1 ${label('chaos', 'Chaos Orb')} ≈ ${quote(exalted / chaos, 'exalted')}`,
+    },
+    ...crafting,
+  ].sort((a, b) => b.price - a.price).map(row => row.text)
+
+  const mirror = values.get('mirror')
+  if (isPrice(mirror)) {
+    rows.unshift(`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**`)
   }
+  return rows
 }
 
 function discordWrite(fetch, url, method, payload) {
@@ -106,7 +116,7 @@ async function marketCard(fetch, contact, now, emojiIds) {
   const emoji = id => emojiIds[id] ? `<:${id}:${emojiIds[id]}>` : ''
   const label = (id, name) => emojiIds[id] ? `${emoji(id)} ${name}` : name
   const quote = (value, id) => `${formatAmount(value)} ${emoji(id) || quoteUnits[id]}`
-  const { divineInExalted, divineInChaos, chaosInExalted, mirrorInDivine, rows } = prices(overview, quote)
+  const rows = priceRows(overview, quote, label)
   const items = overview.items ?? overview.core.items
   const icon = Array.isArray(items) ? items.find(item => item?.id === 'divine')?.icon : undefined
   const thumbnail = typeof icon === 'string' && icon.startsWith('https://') ? icon : divineIconUrl
@@ -117,11 +127,7 @@ async function marketCard(fetch, contact, now, emojiIds) {
     color: 0xb89455,
     thumbnail: { url: thumbnail },
     description: [
-      `Торговая лига · **${league.name}**`, '',
-      `**1 ${label('divine', 'Divine Orb')} ≈ ${quote(divineInExalted, 'exalted')} · ${quote(divineInChaos, 'chaos')}**`,
-      `1 ${label('chaos', 'Chaos Orb')} ≈ ${quote(chaosInExalted, 'exalted')}`,
-      ...(isPrice(mirrorInDivine) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirrorInDivine, 'divine')}**`] : []), '',
-      '**Валюты для крафта**', ...(rows.length ? rows : ['Цены пока недоступны.']), '',
+      `Торговая лига · **${league.name}**`, '', ...rows, '',
       `Проверено · <t:${checkedAt}:R>`, `[Открыть рынок на poe.ninja](${marketPage})`,
     ].join('\n'),
   }
@@ -172,10 +178,12 @@ export async function updateDiscordPrices({
 
 if (import.meta.main) {
   try {
+    const emojiIdsJson = process.env.DISCORD_EMOJI_IDS
+    console.log(`DISCORD_EMOJI_IDS: ${emojiIdsJson ? 'получена' : 'пустая или отсутствует'}`)
     const id = await updateDiscordPrices({
       webhook: process.env.DISCORD_WEBHOOK_URL,
       messageId: process.env.DISCORD_MESSAGE_ID,
-      emojiIdsJson: process.env.DISCORD_EMOJI_IDS,
+      emojiIdsJson,
       publish: process.argv.includes('--publish'),
       contact: process.env.POE_NINJA_CONTACT,
     })
