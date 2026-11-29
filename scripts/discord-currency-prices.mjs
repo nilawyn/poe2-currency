@@ -10,10 +10,15 @@ const currencies = [
   ['greater-jewellers-orb', "Greater Jeweller's Orb"],
   ['perfect-jewellers-orb', "Perfect Jeweller's Orb"],
 ]
-const numberFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })
-const formatAmount = value => value < 0.01 ? '< 0,01' : numberFormat.format(value)
+const wholeAmountFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 })
+const smallAmountFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
 const isPrice = value => Number.isFinite(value) && value > 0
 const isDiscordId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
+
+function formatAmount(value) {
+  if (value < 0.1) return '< 0,1'
+  return (value >= 10 ? wholeAmountFormat : smallAmountFormat).format(value)
+}
 
 function readEmojiIds(json) {
   if (!json) return {}
@@ -73,24 +78,16 @@ function priceRows(overview, quote, label) {
       : inChaos >= 1 ? quote(inChaos, 'chaos')
         : quote(price * exalted, 'exalted')
     return [{ price, text: `${name} · **${formatted}**` }]
-  })
-  const rows = [
-    {
-      price: 1 / divine,
-      text: `**1 ${label('divine', 'Divine Orb')} ≈ ${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**`,
-    },
-    {
-      price: 1 / chaos,
-      text: `1 ${label('chaos', 'Chaos Orb')} ≈ ${quote(exalted / chaos, 'exalted')}`,
-    },
-    ...crafting,
-  ].sort((a, b) => b.price - a.price).map(row => row.text)
+  }).sort((a, b) => b.price - a.price).map(row => row.text)
 
   const mirror = values.get('mirror')
-  if (isPrice(mirror)) {
-    rows.unshift(`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**`)
-  }
-  return rows
+  return [
+    '**Основные валюты**',
+    ...(isPrice(mirror) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**`] : []),
+    `${label('divine', 'Divine Orb')} · **${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**`,
+    `${label('chaos', 'Chaos Orb')} · **${quote(exalted / chaos, 'exalted')}**`,
+    ...(crafting.length ? ['', '**Валюты для крафта**', ...crafting] : []),
+  ]
 }
 
 function discordWrite(fetch, url, method, payload) {
