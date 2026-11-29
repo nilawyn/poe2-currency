@@ -1,0 +1,44 @@
+name: Discord · PoE 2 Currency Prices
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Create the first message (one-time setup)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-currency-prices
+  cancel-in-progress: false
+
+jobs:
+  prices:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.DISCORD_MESSAGE_ID != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Publish or update prices
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MESSAGE_ID: ${{ vars.DISCORD_MESSAGE_ID }}
+          POE_NINJA_CONTACT: ${{ vars.POE_NINJA_CONTACT || format('{0}/{1}', github.server_url, github.repository_owner) }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [ "$PUBLISH" = true ]; then
+            node scripts/discord-currency-prices.mjs --publish
+          else
+            node scripts/discord-currency-prices.mjs
+          fi
