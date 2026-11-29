@@ -13,7 +13,6 @@ const currencies = [
 const numberFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })
 const formatAmount = value => value < 0.01 ? '< 0,01' : numberFormat.format(value)
 const isPrice = value => Number.isFinite(value) && value > 0
-const isMessageId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
 const isDiscordId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
 
 function readEmojiIds(json) {
@@ -45,7 +44,6 @@ async function requestJson(fetch, url, service, options) {
   return response.json().catch(() => { throw new Error(`${service}: некорректный JSON.`) })
 }
 
-function prices(overview) {
 function prices(overview, quote) {
   const core = overview?.core
   if (typeof core?.primary !== 'string' || !core.primary || !Array.isArray(overview.lines) || !overview.lines.length) {
@@ -71,16 +69,11 @@ function prices(overview, quote) {
     if (!isPrice(price)) return []
     const inDivine = price * divine
     const inChaos = price * chaos
-    const quote = inDivine >= 1 ? `${formatAmount(inDivine)} Divine`
-      : inChaos >= 1 ? `${formatAmount(inChaos)} Chaos`
-        : `${formatAmount(price * exalted)} Exalted`
-    return [`${name} · **${quote}**`]
     const formatted = inDivine >= 1 ? quote(inDivine, 'divine')
       : inChaos >= 1 ? quote(inChaos, 'chaos')
         : quote(price * exalted, 'exalted')
     return [`${name} · **${formatted}**`]
   })
-  return { divineInExalted: exalted / divine, divineInChaos: chaos / divine, chaosInExalted: exalted / chaos, rows }
   return {
     divineInExalted: exalted / divine,
     divineInChaos: chaos / divine,
@@ -98,7 +91,6 @@ function discordWrite(fetch, url, method, payload) {
   })
 }
 
-async function marketCard(fetch, contact, now) {
 async function marketCard(fetch, contact, now, emojiIds) {
   const sourceOptions = {
     headers: { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` },
@@ -111,7 +103,6 @@ async function marketCard(fetch, contact, now, emojiIds) {
   const marketUrl = new URL(`${economy}/exchange/current/overview`)
   marketUrl.search = new URLSearchParams({ league: league.id, type: 'Currency' }).toString()
   const overview = await requestJson(fetch, marketUrl, 'poe.ninja (цены)', sourceOptions)
-  const { divineInExalted, divineInChaos, chaosInExalted, rows } = prices(overview)
   const emoji = id => emojiIds[id] ? `<:${id}:${emojiIds[id]}>` : ''
   const label = (id, name) => emojiIds[id] ? `${emoji(id)} ${name}` : name
   const quote = (value, id) => `${formatAmount(value)} ${emoji(id) || quoteUnits[id]}`
@@ -127,8 +118,6 @@ async function marketCard(fetch, contact, now, emojiIds) {
     thumbnail: { url: thumbnail },
     description: [
       `Торговая лига · **${league.name}**`, '',
-      `**1 Divine Orb ≈ ${formatAmount(divineInExalted)} Exalted · ${formatAmount(divineInChaos)} Chaos**`,
-      `1 Chaos Orb ≈ ${formatAmount(chaosInExalted)} Exalted`, '',
       `**1 ${label('divine', 'Divine Orb')} ≈ ${quote(divineInExalted, 'exalted')} · ${quote(divineInChaos, 'chaos')}**`,
       `1 ${label('chaos', 'Chaos Orb')} ≈ ${quote(chaosInExalted, 'exalted')}`,
       ...(isPrice(mirrorInDivine) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirrorInDivine, 'divine')}**`] : []), '',
@@ -139,7 +128,6 @@ async function marketCard(fetch, contact, now, emojiIds) {
 }
 
 export async function updateDiscordPrices({
-  webhook, messageId, publish = false, contact, fetch = globalThis.fetch, now = Date.now,
   webhook, messageId, publish = false, contact, emojiIdsJson, fetch = globalThis.fetch, now = Date.now,
 }) {
   if (!URL.canParse(webhook)) throw new Error('Укажи корректный DISCORD_WEBHOOK_URL.')
@@ -148,7 +136,6 @@ export async function updateDiscordPrices({
     || discordUrl.username || discordUrl.password || discordUrl.search || discordUrl.hash) {
     throw new Error('Укажи URL из кнопки Copy Webhook URL в Discord.')
   }
-  if (publish ? Boolean(messageId) : !isMessageId(messageId)) {
   if (publish ? Boolean(messageId) : !isDiscordId(messageId)) {
     throw new Error(publish
       ? 'DISCORD_MESSAGE_ID уже задан. Запусти обновление без --publish.'
@@ -162,7 +149,6 @@ export async function updateDiscordPrices({
 
   let card
   try {
-    card = await marketCard(fetch, contact, now)
     card = await marketCard(fetch, contact, now, emojiIds)
   } catch (error) {
     if (!publish) {
@@ -180,7 +166,6 @@ export async function updateDiscordPrices({
   const message = await discordWrite(fetch, discordUrl, publish ? 'POST' : 'PATCH', {
     content: '', embeds: [card],
   })
-  if (!isMessageId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
   if (!isDiscordId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
   return message.id
 }
