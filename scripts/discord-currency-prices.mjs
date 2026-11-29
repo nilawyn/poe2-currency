@@ -1,6 +1,8 @@
 const economy = 'https://poe.ninja/poe2/api/economy'
 const marketPage = 'https://poe.ninja/poe2/economy'
 const divineIconUrl = 'https://cdn.poe2db.tw/image/Art/2DItems/Currency/CurrencyModValues.webp'
+const quoteUnits = { divine: 'Divine', chaos: 'Chaos', exalted: 'Exalted' }
+const emojiNames = ['mirror', ...Object.keys(quoteUnits)]
 const currencies = [
   ['annul', 'Orb of Annulment'],
   ['vaal', 'Vaal Orb'],
@@ -12,6 +14,22 @@ const numberFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }
 const formatAmount = value => value < 0.01 ? '< 0,01' : numberFormat.format(value)
 const isPrice = value => Number.isFinite(value) && value > 0
 const isMessageId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
+const isDiscordId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
+
+function readEmojiIds(json) {
+  if (!json) return {}
+  let ids
+  try {
+    ids = JSON.parse(json)
+  } catch {
+    throw new Error('DISCORD_EMOJI_IDS: ожидается JSON с ID эмодзи.')
+  }
+  if (!ids || typeof ids !== 'object' || Array.isArray(ids)
+    || !Object.entries(ids).every(([name, id]) => emojiNames.includes(name) && isDiscordId(id))) {
+    throw new Error('DISCORD_EMOJI_IDS: используй ключи mirror, divine, chaos, exalted и числовые ID в кавычках.')
+  }
+  return ids
+}
 
 async function requestJson(fetch, url, service, options) {
   let response
@@ -28,6 +46,7 @@ async function requestJson(fetch, url, service, options) {
 }
 
 function prices(overview) {
+function prices(overview, quote) {
   const core = overview?.core
   if (typeof core?.primary !== 'string' || !core.primary || !Array.isArray(overview.lines) || !overview.lines.length) {
     throw new Error('poe.ninja: отсутствует обзор цен.')
@@ -56,8 +75,19 @@ function prices(overview) {
       : inChaos >= 1 ? `${formatAmount(inChaos)} Chaos`
         : `${formatAmount(price * exalted)} Exalted`
     return [`${name} · **${quote}**`]
+    const formatted = inDivine >= 1 ? quote(inDivine, 'divine')
+      : inChaos >= 1 ? quote(inChaos, 'chaos')
+        : quote(price * exalted, 'exalted')
+    return [`${name} · **${formatted}**`]
   })
   return { divineInExalted: exalted / divine, divineInChaos: chaos / divine, chaosInExalted: exalted / chaos, rows }
+  return {
+    divineInExalted: exalted / divine,
+    divineInChaos: chaos / divine,
+    chaosInExalted: exalted / chaos,
+    mirrorInDivine: values.get('mirror') * divine,
+    rows,
+  }
 }
 
 function discordWrite(fetch, url, method, payload) {
@@ -69,6 +99,7 @@ function discordWrite(fetch, url, method, payload) {
 }
 
 async function marketCard(fetch, contact, now) {
+async function marketCard(fetch, contact, now, emojiIds) {
   const sourceOptions = {
     headers: { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` },
   }
@@ -81,6 +112,10 @@ async function marketCard(fetch, contact, now) {
   marketUrl.search = new URLSearchParams({ league: league.id, type: 'Currency' }).toString()
   const overview = await requestJson(fetch, marketUrl, 'poe.ninja (цены)', sourceOptions)
   const { divineInExalted, divineInChaos, chaosInExalted, rows } = prices(overview)
+  const emoji = id => emojiIds[id] ? `<:${id}:${emojiIds[id]}>` : ''
+  const label = (id, name) => emojiIds[id] ? `${emoji(id)} ${name}` : name
+  const quote = (value, id) => `${formatAmount(value)} ${emoji(id) || quoteUnits[id]}`
+  const { divineInExalted, divineInChaos, chaosInExalted, mirrorInDivine, rows } = prices(overview, quote)
   const items = overview.items ?? overview.core.items
   const icon = Array.isArray(items) ? items.find(item => item?.id === 'divine')?.icon : undefined
   const thumbnail = typeof icon === 'string' && icon.startsWith('https://') ? icon : divineIconUrl
@@ -94,6 +129,9 @@ async function marketCard(fetch, contact, now) {
       `Торговая лига · **${league.name}**`, '',
       `**1 Divine Orb ≈ ${formatAmount(divineInExalted)} Exalted · ${formatAmount(divineInChaos)} Chaos**`,
       `1 Chaos Orb ≈ ${formatAmount(chaosInExalted)} Exalted`, '',
+      `**1 ${label('divine', 'Divine Orb')} ≈ ${quote(divineInExalted, 'exalted')} · ${quote(divineInChaos, 'chaos')}**`,
+      `1 ${label('chaos', 'Chaos Orb')} ≈ ${quote(chaosInExalted, 'exalted')}`,
+      ...(isPrice(mirrorInDivine) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirrorInDivine, 'divine')}**`] : []), '',
       '**Валюты для крафта**', ...(rows.length ? rows : ['Цены пока недоступны.']), '',
       `Проверено · <t:${checkedAt}:R>`, `[Открыть рынок на poe.ninja](${marketPage})`,
     ].join('\n'),
@@ -102,6 +140,7 @@ async function marketCard(fetch, contact, now) {
 
 export async function updateDiscordPrices({
   webhook, messageId, publish = false, contact, fetch = globalThis.fetch, now = Date.now,
+  webhook, messageId, publish = false, contact, emojiIdsJson, fetch = globalThis.fetch, now = Date.now,
 }) {
   if (!URL.canParse(webhook)) throw new Error('Укажи корректный DISCORD_WEBHOOK_URL.')
   const discordUrl = new URL(webhook)
@@ -110,11 +149,13 @@ export async function updateDiscordPrices({
     throw new Error('Укажи URL из кнопки Copy Webhook URL в Discord.')
   }
   if (publish ? Boolean(messageId) : !isMessageId(messageId)) {
+  if (publish ? Boolean(messageId) : !isDiscordId(messageId)) {
     throw new Error(publish
       ? 'DISCORD_MESSAGE_ID уже задан. Запусти обновление без --publish.'
       : 'Укажи DISCORD_MESSAGE_ID или явно запусти первую публикацию с --publish.')
   }
   if (!contact) throw new Error('Укажи POE_NINJA_CONTACT (URL профиля или адрес для связи).')
+  const emojiIds = readEmojiIds(emojiIdsJson)
 
   if (publish) discordUrl.searchParams.set('wait', 'true')
   else discordUrl.pathname += `/messages/${messageId}`
@@ -122,6 +163,7 @@ export async function updateDiscordPrices({
   let card
   try {
     card = await marketCard(fetch, contact, now)
+    card = await marketCard(fetch, contact, now, emojiIds)
   } catch (error) {
     if (!publish) {
       try {
@@ -139,6 +181,7 @@ export async function updateDiscordPrices({
     content: '', embeds: [card],
   })
   if (!isMessageId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
+  if (!isDiscordId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
   return message.id
 }
 
@@ -147,6 +190,7 @@ if (import.meta.main) {
     const id = await updateDiscordPrices({
       webhook: process.env.DISCORD_WEBHOOK_URL,
       messageId: process.env.DISCORD_MESSAGE_ID,
+      emojiIdsJson: process.env.DISCORD_EMOJI_IDS,
       publish: process.argv.includes('--publish'),
       contact: process.env.POE_NINJA_CONTACT,
     })
