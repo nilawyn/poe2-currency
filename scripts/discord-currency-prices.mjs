@@ -1,14 +1,15 @@
 const economy = 'https://poe.ninja/poe2/api/economy'
+const marketPage = 'https://poe.ninja/poe2/economy'
+const divineIconUrl = 'https://cdn.poe2db.tw/image/Art/2DItems/Currency/CurrencyModValues.webp'
 const currencies = [
-  ['divine', 'Divine Orb'],
-  ['chaos', 'Chaos Orb'],
   ['annul', 'Orb of Annulment'],
   ['vaal', 'Vaal Orb'],
   ['chance', 'Orb of Chance'],
   ['greater-jewellers-orb', "Greater Jeweller's Orb"],
   ['perfect-jewellers-orb', "Perfect Jeweller's Orb"],
 ]
-const numberFormat = new Intl.NumberFormat('ru-RU', { maximumSignificantDigits: 4 })
+const numberFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })
+const formatAmount = value => value < 0.01 ? '< 0,01' : numberFormat.format(value)
 const isPrice = value => Number.isFinite(value) && value > 0
 const isMessageId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
 
@@ -26,32 +27,77 @@ async function requestJson(fetch, url, service, options) {
   return response.json().catch(() => { throw new Error(`${service}: некорректный JSON.`) })
 }
 
-function priceRows(overview) {
+function prices(overview) {
   const core = overview?.core
   if (typeof core?.primary !== 'string' || !core.primary || !Array.isArray(overview.lines) || !overview.lines.length) {
     throw new Error('poe.ninja: отсутствует обзор цен.')
   }
   const values = new Map(overview.lines.filter(line => isPrice(line?.primaryValue)).map(line => [line.id, line.primaryValue]))
   // core.rates gives units of the target currency per one unit of core.primary.
-  function inPrimary(id) {
+  function unitsPerPrimary(id) {
     if (id === core.primary) return 1
     const rate = core.rates?.[id]
-    return isPrice(rate) ? 1 / rate : values.get(id)
+    return isPrice(rate) ? rate : 1 / values.get(id)
   }
 
-  const exalted = inPrimary('exalted')
-  const chaos = inPrimary('chaos')
-  if (![exalted, chaos, inPrimary('divine')].every(isPrice)) {
+  const divine = unitsPerPrimary('divine')
+  const chaos = unitsPerPrimary('chaos')
+  const exalted = unitsPerPrimary('exalted')
+  if (![divine, chaos, exalted].every(isPrice)) {
     throw new Error('poe.ninja: отсутствует курс Divine, Chaos или Exalted.')
   }
-  return currencies.flatMap(([id, name]) => {
-    const price = inPrimary(id)
+
+  const rows = currencies.flatMap(([id, name]) => {
+    const price = values.get(id)
     if (!isPrice(price)) return []
-    const inExalted = `${numberFormat.format(price / exalted)} Exalted`
-    const inChaos = `${numberFormat.format(price / chaos)} Chaos`
-    const quote = id === 'chaos' ? inExalted : `${inExalted} · ${inChaos}`
-    return [`**1 ${name}** ≈ ${quote}`]
+    const inDivine = price * divine
+    const inChaos = price * chaos
+    const quote = inDivine >= 1 ? `${formatAmount(inDivine)} Divine`
+      : inChaos >= 1 ? `${formatAmount(inChaos)} Chaos`
+        : `${formatAmount(price * exalted)} Exalted`
+    return [`${name} · **${quote}**`]
   })
+  return { divineInExalted: exalted / divine, divineInChaos: chaos / divine, chaosInExalted: exalted / chaos, rows }
+}
+
+function discordWrite(fetch, url, method, payload) {
+  return requestJson(fetch, url, 'Discord webhook', {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }),
+  })
+}
+
+async function marketCard(fetch, contact, now) {
+  const sourceOptions = {
+    headers: { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` },
+  }
+  const leagues = await requestJson(fetch, new URL(`${economy}/leagues`), 'poe.ninja (лиги)', sourceOptions)
+  const league = Array.isArray(leagues) ? leagues[0] : undefined
+  if (typeof league?.id !== 'string' || !league.id.trim() || typeof league.name !== 'string' || !league.name.trim()) {
+    throw new Error('poe.ninja: текущая торговая лига недоступна.')
+  }
+  const marketUrl = new URL(`${economy}/exchange/current/overview`)
+  marketUrl.search = new URLSearchParams({ league: league.id, type: 'Currency' }).toString()
+  const overview = await requestJson(fetch, marketUrl, 'poe.ninja (цены)', sourceOptions)
+  const { divineInExalted, divineInChaos, chaosInExalted, rows } = prices(overview)
+  const items = overview.items ?? overview.core.items
+  const icon = Array.isArray(items) ? items.find(item => item?.id === 'divine')?.icon : undefined
+  const thumbnail = typeof icon === 'string' && icon.startsWith('https://') ? icon : divineIconUrl
+  const checkedAt = Math.floor(now() / 1000)
+
+  return {
+    title: 'PoE 2 · Рынок валют',
+    color: 0xb89455,
+    thumbnail: { url: thumbnail },
+    description: [
+      `Торговая лига · **${league.name}**`, '',
+      `**1 Divine Orb ≈ ${formatAmount(divineInExalted)} Exalted · ${formatAmount(divineInChaos)} Chaos**`,
+      `1 Chaos Orb ≈ ${formatAmount(chaosInExalted)} Exalted`, '',
+      '**Валюты для крафта**', ...(rows.length ? rows : ['Цены пока недоступны.']), '',
+      `Проверено · <t:${checkedAt}:R>`, `[Открыть рынок на poe.ninja](${marketPage})`,
+    ].join('\n'),
+  }
 }
 
 export async function updateDiscordPrices({
@@ -70,39 +116,27 @@ export async function updateDiscordPrices({
   }
   if (!contact) throw new Error('Укажи POE_NINJA_CONTACT (URL профиля или адрес для связи).')
 
-  const sourceOptions = {
-    headers: { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` },
-  }
-  const leagues = await requestJson(fetch, new URL(`${economy}/leagues`), 'poe.ninja (лиги)', sourceOptions)
-  const league = Array.isArray(leagues) ? leagues[0] : undefined
-  if (typeof league?.id !== 'string' || !league.id.trim() || typeof league.name !== 'string' || !league.name.trim()) {
-    throw new Error('poe.ninja: текущая торговая лига недоступна.')
-  }
-  const marketUrl = new URL(`${economy}/exchange/current/overview`)
-  marketUrl.search = new URLSearchParams({ league: league.id, type: 'Currency' }).toString()
-  const overview = await requestJson(fetch, marketUrl, 'poe.ninja (цены)', sourceOptions)
-  const rows = priceRows(overview)
-  const checkedAt = Math.floor(now() / 1000)
-
   if (publish) discordUrl.searchParams.set('wait', 'true')
   else discordUrl.pathname += `/messages/${messageId}`
 
-  const message = await requestJson(fetch, discordUrl, 'Discord webhook', {
-    method: publish ? 'POST' : 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      allowed_mentions: { parse: [] },
-      embeds: [{
-        title: 'PoE 2 · Курс валют',
-        url: 'https://poe.ninja/poe2/economy',
-        color: 0xb89455,
-        description: [
-          `Торговая лига · **${league.name}**`, '', ...rows, '',
-          `Последняя успешная проверка · <t:${checkedAt}:R>`,
-        ].join('\n'),
-        footer: { text: 'Источник · poe.ninja' },
-      }],
-    }),
+  let card
+  try {
+    card = await marketCard(fetch, contact, now)
+  } catch (error) {
+    if (!publish) {
+      try {
+        await discordWrite(fetch, discordUrl, 'PATCH', {
+          content: '⚠️ Источник временно недоступен. Ниже — цены на момент последней успешной проверки.',
+        })
+      } catch (statusError) {
+        throw new Error(`${error.message} ${statusError.message}`)
+      }
+    }
+    throw error
+  }
+
+  const message = await discordWrite(fetch, discordUrl, publish ? 'POST' : 'PATCH', {
+    content: '', embeds: [card],
   })
   if (!isMessageId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
   return message.id
