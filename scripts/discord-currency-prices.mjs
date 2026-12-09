@@ -29,11 +29,12 @@ const abyssOmens = new Set([
 ])
 const hourMs = 3_600_000
 const comparisonToleranceMs = 15 * 60_000
+const fallbackRetryMs = 5 * 60_000
 const wholeAmountFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 })
 const smallAmountFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
 const changeFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1, signDisplay: 'exceptZero' })
 const isPrice = value => Number.isFinite(value) && value > 0
-const isDiscordId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
+export const isDiscordId = value => typeof value === 'string' && /^\d{17,20}$/.test(value)
 
 function formatAmount(value) {
   if (value < 0.1) return '< 0,1'
@@ -55,18 +56,75 @@ function readEmojiIds(json) {
   return ids
 }
 
-async function requestJson(fetch, url, service, options) {
-  let response
+async function request(fetch, url, service, options) {
   try {
-    response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15_000) })
+    return await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15_000) })
   } catch {
     // The original error may expose the Discord webhook token in its URL.
     throw new Error(`${service}: ошибка соединения или истекло время ожидания.`)
   }
+}
+
+function readJson(response, service) {
+  return response.json().catch(() => { throw new Error(`${service}: некорректный JSON.`) })
+}
+
+export async function requestJson(fetch, url, service, options) {
+  const response = await request(fetch, url, service, options)
   if (!response.ok) {
     throw new Error(`${service}: HTTP ${response.status}.`)
   }
-  return response.json().catch(() => { throw new Error(`${service}: некорректный JSON.`) })
+  return readJson(response, service)
+}
+
+function retryAt(header, receivedAt) {
+  const deadline = /^\d+$/.test(header ?? '') ? receivedAt + Number(header) * 1000 : Date.parse(header)
+  return Number.isFinite(deadline) ? Math.max(receivedAt, deadline) : receivedAt + fallbackRetryMs
+}
+
+function cacheExpiry(headers, cacheControl, expiresHeader, receivedAt) {
+  if (/(?:^|,)\s*no-cache\b/i.test(cacheControl)) return receivedAt
+  const maxAge = /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?\s*(?=,|$)/i.exec(cacheControl)
+  const date = Date.parse(headers.get('Date'))
+  const issuedAt = Number.isFinite(date) ? date : receivedAt
+  const lifetime = maxAge ? Number(maxAge[1]) * 1000 : Date.parse(expiresHeader) - issuedAt
+  const age = Math.max(receivedAt - issuedAt, (Number(headers.get('Age')) || 0) * 1000)
+  return receivedAt + (Number.isFinite(lifetime) ? Math.max(0, lifetime - age) : 0)
+}
+
+function marketSource(fetch, contact, cache, now) {
+  const sourceHeaders = { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` }
+  let limited = false
+  return async (slot, url, service, parse) => {
+    const stored = cache.responses[slot]
+    const previous = stored?.url === url.href && Object.hasOwn(stored, 'data') ? stored : undefined
+    if (previous?.expiresAt > now()) return parse(previous.data)
+    if (limited || cache.retryAt > now()) throw new Error(`${service}: HTTP 429, опрос на паузе.`)
+    const headers = { ...sourceHeaders }
+    if (previous?.etag) headers['If-None-Match'] = previous.etag
+    // Node fetch otherwise adds cache-bypass headers to a manual If-None-Match request.
+    const response = await request(fetch, url, service, { headers, cache: 'force-cache' })
+    const receivedAt = now()
+    if (response.status === 429) {
+      limited = true
+      cache.retryAt = retryAt(response.headers.get('Retry-After'), receivedAt)
+    }
+    const unchanged = response.status === 304 && previous?.etag
+    if (!unchanged && !response.ok) throw new Error(`${service}: HTTP ${response.status}.`)
+    const data = unchanged ? previous.data : await readJson(response, service)
+    const parsed = parse(data)
+    const cacheControl = response.headers.get('Cache-Control') ?? (unchanged ? previous.cacheControl : null) ?? ''
+    const expiresHeader = response.headers.get('Expires') ?? (unchanged ? previous.expiresHeader : null)
+    const etag = response.headers.get('ETag') ?? (unchanged ? previous.etag : null)
+    const expiresAt = cacheExpiry(response.headers, cacheControl, expiresHeader, receivedAt)
+    if (/(?:^|,)\s*(?:no-store|private)\b/i.test(cacheControl) || response.headers.get('Vary')?.trim() === '*'
+      || (!etag && expiresAt <= receivedAt)) {
+      delete cache.responses[slot]
+    } else {
+      cache.responses[slot] = { url: url.href, data, etag, cacheControl, expiresHeader, expiresAt }
+    }
+    return parsed
+  }
 }
 
 function readOverview(overview) {
@@ -92,64 +150,93 @@ function readOverview(overview) {
   return { primary: core.primary, lines, values, items, unitsPerPrimary }
 }
 
-function priceRows(values, { divine, chaos, exalted }, quote, label, quotePrice, change) {
+function itemName(name) {
+  return name.trim().replace(/\s+/g, ' ').slice(0, 100).replace(/[\\`*_~|<>\[\]]/g, '\\$&')
+}
+
+function priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice, change) {
+  const { values } = market
   const currencyChange = id => change(`Currency:${id}`)
-
-  const crafting = currencies.flatMap(([id, name]) => {
-    const price = values.get(id)
-    if (!isPrice(price)) return []
-    return [{ price, text: `${name} · **${quotePrice(price)}**${currencyChange(id)}` }]
-  }).sort((a, b) => b.price - a.price).map(row => row.text)
-
   const mirror = values.get('mirror')
-  return [
-    '**Основные валюты**',
-    ...(isPrice(mirror) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**${currencyChange('mirror')}`] : []),
+  const reference = [
     `${label('divine', 'Divine Orb')} · **${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**${currencyChange('divine')}`,
     `${label('chaos', 'Chaos Orb')} · **${quote(exalted / chaos, 'exalted')}**${currencyChange('chaos')}`,
-    ...(crafting.length ? ['', '**Валюты для крафта**', ...crafting] : []),
+    `${label('exalted', 'Exalted Orb')} · **${quote(chaos / exalted, 'chaos')}**`,
   ]
+  const main = isPrice(mirror) ? [
+    `${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**${currencyChange('mirror')}`, ...reference,
+  ] : reference
+  const crafting = currencies.filter(([id]) => values.has(id)).sort(([a], [b]) => values.get(b) - values.get(a))
+  const known = new Set([...emojiNames, ...currencies.map(([id]) => id)])
+  const extra = market.lines.flatMap(line => {
+    const name = market.items.get(line.id)?.name
+    if (known.has(line.id) || typeof name !== 'string' || !name.trim()) return []
+    return [{ id: line.id, name, price: line.primaryValue, volume: isPrice(line.volumePrimaryValue) ? line.volumePrimaryValue : 0 }]
+  })
+  const listed = [...crafting, ...rankItems(extra).map(item => [item.id, item.name])].slice(0, 12 - main.length)
+  const craftingRows = listed.map(([id, name]) => `${itemName(name)} · **${quotePrice(values.get(id))}**${currencyChange(id)}`)
+  return { reference, rows: [
+    '**Основные валюты**', ...main,
+    ...(craftingRows.length ? ['', '**Валюты для крафта**', ...craftingRows] : []),
+  ] }
 }
 
-function topItems(entries) {
-  return [...entries].sort((a, b) => b.volume - a.volume || b.price - a.price).slice(0, 3)
+function rankItems(entries) {
+  return [...entries].sort((a, b) => b.volume - a.volume || b.price - a.price)
 }
 
-function categoryFields(markets, quotePrice, change) {
+function categorySections(markets, quotePrice, change) {
   const abyss = markets.get('Abyss') ?? []
   const ritual = markets.get('Ritual') ?? []
   const isOmen = item => item.name.startsWith('Omen of ')
   // poe.ninja can list Abyss omens alongside Ritual omens. Prefer the Abyss quote when both exist.
   const abyssal = new Map([...ritual.filter(item => abyssOmens.has(item.name)), ...abyss.filter(isOmen)]
     .map(item => [item.name, item]))
-  return categories.map(([type, name]) => {
-    let items = topItems(markets.get(type) ?? [])
-    if (type === 'Abyss') items = [...topItems(abyss.filter(item => !isOmen(item))), ...topItems(abyssal.values())]
-    if (type === 'Ritual') items = topItems(ritual.filter(item => isOmen(item) && !abyssal.has(item.name)))
-    const rows = items.map(item => {
-      const name = item.name.slice(0, 80).replace(/[\\`*_~|<>\[\]]/g, '\\$&')
-      return `${name} · **${quotePrice(item.price)}**${change(item.key)}`
-    })
-    if (!markets.has(type)) rows.push('Котировки временно недоступны.')
-    const value = rows.reduce((text, row) => {
+  const views = categories.map(([type, name]) => {
+    const renderRows = items => {
+      const rows = items.map(item => `${itemName(item.name)} · **${quotePrice(item.price)}**${change(item.key)}`)
+      if (!markets.has(type)) rows.push('Котировки временно недоступны.')
+      return rows.length ? rows : ['Нет котировок.']
+    }
+    if (type === 'Abyss') {
+      const bones = rankItems(abyss.filter(item => !isOmen(item)))
+      const omens = rankItems(abyssal.values())
+      const boneCount = Math.min(bones.length, Math.max(4, 8 - omens.length))
+      return { type, name, rows: renderRows([...bones.slice(0, boneCount), ...omens.slice(0, 8 - boneCount)]),
+        preview: renderRows([...bones.slice(0, 3), ...omens.slice(0, 3)]) }
+    }
+    const items = rankItems(type === 'Ritual'
+      ? ritual.filter(item => isOmen(item) && !abyssal.has(item.name))
+      : markets.get(type) ?? [])
+    return { type, name, rows: renderRows(items.slice(0, 8)), preview: renderRows(items.slice(0, 3)) }
+  })
+  const previewFields = views.map(({ name, preview }) => {
+    const value = preview.reduce((text, row) => {
       const next = text ? `${text}\n${row}` : row
       return next.length <= 1_024 ? next : text
     }, '')
     return { name, value: value || 'Нет котировок.', inline: false }
   })
+  return { sections: views.map(({ type, name, rows }) => ({ type, name, rows })), previewFields }
 }
 
-async function loadHistory(path) {
-  if (!path) return []
+async function loadMarketState(path) {
+  const state = { history: [], api: { responses: {}, retryAt: 0 } }
+  if (!path) return state
   try {
-    const history = JSON.parse(await readFile(path, 'utf8'))
-    return Array.isArray(history) ? history : []
+    const saved = JSON.parse(await readFile(path, 'utf8'))
+    if (Array.isArray(saved)) state.history = saved
+    if (Array.isArray(saved?.history)) state.history = saved.history
+    if (saved?.api?.responses && typeof saved.api.responses === 'object' && !Array.isArray(saved.api.responses)) {
+      state.api.responses = saved.api.responses
+    }
+    if (Number.isFinite(saved?.api?.retryAt)) state.api.retryAt = saved.api.retryAt
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) {
       console.warn('История рынка: не удалось прочитать предыдущие снимки.')
     }
-    return []
   }
+  return state
 }
 
 function discordWrite(fetch, url, method, payload) {
@@ -160,19 +247,18 @@ function discordWrite(fetch, url, method, payload) {
   })
 }
 
-async function marketCard(fetch, contact, checkedAt, emojiIds, history) {
-  const sourceOptions = {
-    headers: { Accept: 'application/json', 'User-Agent': `PoE2-Helper-Discord/1.0 (${contact})` },
-  }
-  const leagues = await requestJson(fetch, new URL(`${economy}/leagues`), 'poe.ninja (лиги)', sourceOptions)
-  const league = Array.isArray(leagues) ? leagues[0] : undefined
-  if (typeof league?.id !== 'string' || !league.id.trim() || typeof league.name !== 'string' || !league.name.trim()) {
-    throw new Error('poe.ninja: текущая торговая лига недоступна.')
-  }
+async function marketCard(readSource, checkedAt, emojiIds, history) {
+  const league = await readSource('leagues', new URL(`${economy}/leagues`), 'poe.ninja (лиги)', leagues => {
+    const first = Array.isArray(leagues) ? leagues[0] : undefined
+    if (typeof first?.id !== 'string' || !first.id.trim() || typeof first.name !== 'string' || !first.name.trim()) {
+      throw new Error('poe.ninja: текущая торговая лига недоступна.')
+    }
+    return first
+  })
   async function getOverview(type) {
     const url = new URL(`${economy}/exchange/current/overview`)
     url.search = new URLSearchParams({ league: league.id, type }).toString()
-    return readOverview(await requestJson(fetch, url, `poe.ninja (${type})`, sourceOptions))
+    return readSource(type, url, `poe.ninja (${type})`, readOverview)
   }
   const market = await getOverview('Currency')
   if (!market.values.size) throw new Error('poe.ninja: отсутствует обзор цен.')
@@ -229,22 +315,52 @@ async function marketCard(fetch, contact, checkedAt, emojiIds, history) {
   const quote = (value, id) => `${formatAmount(value)} ${emoji(id) || quoteUnits[id]}`
   const quotePrice = price => price * divine >= 1 ? quote(price * divine, 'divine')
     : price * chaos >= 1 ? quote(price * chaos, 'chaos') : quote(price * exalted, 'exalted')
-  const rows = priceRows(market.values, { divine, chaos, exalted }, quote, label, quotePrice, change)
+  const { reference, rows } = priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice, change)
   const icon = market.items.get('divine')?.icon
   const thumbnail = typeof icon === 'string' && icon.startsWith('https://') ? icon : divineIconUrl
+  const checkedLine = `Проверено · <t:${Math.floor(checkedAt / 1000)}:R> [Открыть рынок на poe.ninja](${marketPage})`
+  const leagueLine = `Торговая лига · **${itemName(league.name)}**`
   const card = {
     title: 'PoE 2 · Рынок валют',
     color: 0xb89455,
     thumbnail: { url: thumbnail },
-    description: [
-      `Торговая лига · **${league.name}**`, '', ...rows, '',
-      `Проверено · <t:${Math.floor(checkedAt / 1000)}:R>`, `[Открыть рынок на poe.ninja](${marketPage})`,
-    ].join('\n'),
-    fields: categoryFields(markets, quotePrice, change),
-    footer: { text: 'Изменение за ≈1 ч · цена в Exalted Orb' },
+    description: [leagueLine, '', ...rows].join('\n'),
   }
   recent.push({ league: league.id, checkedAt, prices: Object.fromEntries(prices) })
-  return { card, recent }
+  return { card, ...categorySections(markets, quotePrice, change), recent, leagueLine, reference, checkedLine }
+}
+
+export async function collectDiscordMarket({ contact, emojiIdsJson, historyPath, fetch = globalThis.fetch, now = Date.now }) {
+  if (!contact) throw new Error('Укажи POE_NINJA_CONTACT (URL профиля или адрес для связи).')
+  return collectMarket(fetch, contact, readEmojiIds(emojiIdsJson), historyPath, now)
+}
+
+async function collectMarket(fetch, contact, emojiIds, historyPath, now) {
+  const state = await loadMarketState(historyPath)
+  try {
+    const readSource = marketSource(fetch, contact, state.api, now)
+    const market = await marketCard(readSource, now(), emojiIds, state.history)
+    return { ...market, apiCache: state.api }
+  } finally {
+    // Keep validators and backoff even if the source fails or Discord rejects the update.
+    await saveMarketState(historyPath, state)
+  }
+}
+
+async function saveMarketState(path, state) {
+  if (!path) return
+  try {
+    await mkdir(dirname(path), { recursive: true })
+    const temporary = `${path}.tmp`
+    await writeFile(temporary, JSON.stringify(state), 'utf8')
+    await rename(temporary, path)
+  } catch {
+    console.warn('История рынка: не удалось сохранить снимок.')
+  }
+}
+
+export async function savePublishedMarket(path, market) {
+  await saveMarketState(path, { history: market.recent, api: market.apiCache })
 }
 
 export async function updateDiscordPrices({
@@ -267,10 +383,9 @@ export async function updateDiscordPrices({
   if (publish) discordUrl.searchParams.set('wait', 'true')
   else discordUrl.pathname += `/messages/${messageId}`
 
-  const history = await loadHistory(historyPath)
   let market
   try {
-    market = await marketCard(fetch, contact, now(), emojiIds, history)
+    market = await collectMarket(fetch, contact, emojiIds, historyPath, now)
   } catch (error) {
     if (!publish) {
       try {
@@ -285,19 +400,10 @@ export async function updateDiscordPrices({
   }
 
   const message = await discordWrite(fetch, discordUrl, publish ? 'POST' : 'PATCH', {
-    content: '', embeds: [market.card],
+    content: '', embeds: [{ ...market.card, fields: market.previewFields }, { description: market.checkedLine }],
   })
   if (!isDiscordId(message?.id)) throw new Error('Discord webhook: ответ без ID сообщения. Проверь канал.')
-  if (historyPath) {
-    try {
-      await mkdir(dirname(historyPath), { recursive: true })
-      const temporary = `${historyPath}.tmp`
-      await writeFile(temporary, JSON.stringify(market.recent), 'utf8')
-      await rename(temporary, historyPath)
-    } catch {
-      console.warn('История рынка: не удалось сохранить снимок.')
-    }
-  }
+  await savePublishedMarket(historyPath, market)
   return message.id
 }
 
@@ -309,7 +415,7 @@ if (import.meta.main) {
       webhook: process.env.DISCORD_WEBHOOK_URL,
       messageId: process.env.DISCORD_MESSAGE_ID,
       emojiIdsJson,
-      historyPath: process.env.DISCORD_MARKET_HISTORY_PATH,
+      historyPath: process.env.DISCORD_MARKET_HISTORY_PATH || '.tmp/discord-market-history.json',
       publish: process.argv.includes('--publish'),
       contact: process.env.POE_NINJA_CONTACT,
     })
