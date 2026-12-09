@@ -22,6 +22,8 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.DISCORD_MESSAGE_ID != '')
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    env:
+      MARKET_STATE_CACHE_KEY: discord-market-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,12 +32,12 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Restore and save market history
-        uses: actions/cache@v6
+      - name: Restore market state
+        uses: actions/cache/restore@v6
         continue-on-error: true
         with:
           path: .tmp/discord-market-history.json
-          key: discord-market-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ env.MARKET_STATE_CACHE_KEY }}
           restore-keys: discord-market-history-v1-
       - name: Publish or update prices
         env:
@@ -51,3 +53,10 @@ jobs:
           else
             node scripts/discord-currency-prices.mjs
           fi
+      - name: Save market state
+        if: ${{ !cancelled() && hashFiles('.tmp/discord-market-history.json') != '' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: .tmp/discord-market-history.json
+          key: ${{ env.MARKET_STATE_CACHE_KEY }}
