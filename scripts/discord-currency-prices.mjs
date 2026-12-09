@@ -5,7 +5,8 @@ const economy = 'https://poe.ninja/poe2/api/economy'
 const marketPage = 'https://poe.ninja/poe2/economy'
 const divineIconUrl = 'https://cdn.poe2db.tw/image/Art/2DItems/Currency/CurrencyModValues.webp'
 const quoteUnits = { divine: 'Divine', chaos: 'Chaos', exalted: 'Exalted' }
-const emojiNames = ['mirror', ...Object.keys(quoteUnits)]
+const referenceCurrencyIds = ['mirror', ...Object.keys(quoteUnits)]
+export const marketEmojiNames = ['mirrorofkalandra', ...referenceCurrencyIds]
 const currencies = [
   ['annul', 'Orb of Annulment'],
   ['vaal', 'Vaal Orb'],
@@ -41,7 +42,7 @@ function formatAmount(value) {
   return (value >= 10 ? wholeAmountFormat : smallAmountFormat).format(value)
 }
 
-function readEmojiIds(json) {
+export function readEmojiIds(json) {
   if (!json) return {}
   let ids
   try {
@@ -50,8 +51,8 @@ function readEmojiIds(json) {
     throw new Error('DISCORD_EMOJI_IDS: ожидается JSON с ID эмодзи.')
   }
   if (!ids || typeof ids !== 'object' || Array.isArray(ids)
-    || !Object.entries(ids).every(([name, id]) => emojiNames.includes(name) && isDiscordId(id))) {
-    throw new Error('DISCORD_EMOJI_IDS: используй ключи mirror, divine, chaos, exalted и числовые ID в кавычках.')
+    || !Object.entries(ids).every(([name, id]) => marketEmojiNames.includes(name) && isDiscordId(id))) {
+    throw new Error('DISCORD_EMOJI_IDS: используй ключи mirror или mirrorofkalandra, divine, chaos, exalted и числовые ID в кавычках.')
   }
   return ids
 }
@@ -72,7 +73,9 @@ function readJson(response, service) {
 export async function requestJson(fetch, url, service, options) {
   const response = await request(fetch, url, service, options)
   if (!response.ok) {
-    throw new Error(`${service}: HTTP ${response.status}.`)
+    const error = await response.json().catch(() => undefined)
+    const code = Number.isSafeInteger(error?.code) ? ` (Discord ${error.code})` : ''
+    throw new Error(`${service}: HTTP ${response.status}${code}.`)
   }
   return readJson(response, service)
 }
@@ -159,24 +162,22 @@ function priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice,
   const currencyChange = id => change(`Currency:${id}`)
   const mirror = values.get('mirror')
   const reference = [
+    ...(isPrice(mirror) ? [`${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**${currencyChange('mirror')}`] : []),
     `${label('divine', 'Divine Orb')} · **${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**${currencyChange('divine')}`,
     `${label('chaos', 'Chaos Orb')} · **${quote(exalted / chaos, 'exalted')}**${currencyChange('chaos')}`,
-    `${label('exalted', 'Exalted Orb')} · **${quote(chaos / exalted, 'chaos')}**`,
   ]
-  const main = isPrice(mirror) ? [
-    `${label('mirror', 'Mirror of Kalandra')} · **${quote(mirror * divine, 'divine')}**${currencyChange('mirror')}`, ...reference,
-  ] : reference
   const crafting = currencies.filter(([id]) => values.has(id)).sort(([a], [b]) => values.get(b) - values.get(a))
-  const known = new Set([...emojiNames, ...currencies.map(([id]) => id)])
+  const known = new Set([...referenceCurrencyIds, ...currencies.map(([id]) => id)])
   const extra = market.lines.flatMap(line => {
-    const name = market.items.get(line.id)?.name
-    if (known.has(line.id) || typeof name !== 'string' || !name.trim()) return []
+    const rawName = market.items.get(line.id)?.name
+    const name = typeof rawName === 'string' ? rawName.trim() : ''
+    if (known.has(line.id) || !name || name === 'Exalted Orb') return []
     return [{ id: line.id, name, price: line.primaryValue, volume: isPrice(line.volumePrimaryValue) ? line.volumePrimaryValue : 0 }]
   })
-  const listed = [...crafting, ...rankItems(extra).map(item => [item.id, item.name])].slice(0, 12 - main.length)
+  const listed = [...crafting, ...rankItems(extra).map(item => [item.id, item.name])].slice(0, 12 - reference.length)
   const craftingRows = listed.map(([id, name]) => `${itemName(name)} · **${quotePrice(values.get(id))}**${currencyChange(id)}`)
   return { reference, rows: [
-    '**Основные валюты**', ...main,
+    '**Основные валюты**', ...reference,
     ...(craftingRows.length ? ['', '**Валюты для крафта**', ...craftingRows] : []),
   ] }
 }
@@ -310,8 +311,14 @@ async function marketCard(readSource, checkedAt, emojiIds, history) {
     return ` · ${arrow}${changeFormat.format(rounded)}%`
   }
 
-  const emoji = id => emojiIds[id] ? `<:${id}:${emojiIds[id]}>` : ''
-  const label = (id, name) => emojiIds[id] ? `${emoji(id)} ${name}` : name
+  const emoji = id => {
+    const name = id === 'mirror' && emojiIds.mirrorofkalandra ? 'mirrorofkalandra' : id
+    return emojiIds[name] ? `<:${name}:${emojiIds[name]}>` : ''
+  }
+  const label = (id, name) => {
+    const icon = emoji(id)
+    return icon ? `${icon} ${name}` : name
+  }
   const quote = (value, id) => `${formatAmount(value)} ${emoji(id) || quoteUnits[id]}`
   const quotePrice = price => price * divine >= 1 ? quote(price * divine, 'divine')
     : price * chaos >= 1 ? quote(price * chaos, 'chaos') : quote(price * exalted, 'exalted')
