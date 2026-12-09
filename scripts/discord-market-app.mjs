@@ -1,36 +1,59 @@
 import { createPublicKey, verify } from 'node:crypto'
 import { createServer } from 'node:http'
-import { collectDiscordMarket, isDiscordId, requestJson, savePublishedMarket } from './discord-currency-prices.mjs'
+import { collectDiscordMarket, isDiscordId, marketEmojiNames, readEmojiIds, requestJson, savePublishedMarket } from './discord-currency-prices.mjs'
 
-const selectId = 'poe2-market-section'
-const privateSelectId = 'poe2-market-private-section'
+const panelSectionId = 'poe2-market-section'
+const privateSectionId = 'poe2-market-private-section'
+const discordApi = 'https://discord.com/api/v10'
 const hourMs = 3_600_000
 const signatureWindowMs = 5 * 60_000
 const maxBodyBytes = 64 * 1024
 const noMentions = { parse: [] }
 const ephemeral = 1 << 6
 
-function sectionMenu(sections, customId, selected) {
-  return [{ type: 1, components: [{
-    type: 3,
-    custom_id: customId,
-    placeholder: 'Выбрать раздел рынка',
-    options: sections.map(({ type, name }) => ({ label: name, value: type, default: type === selected })),
-  }] }]
+function sectionButtons(sections, customId, selected) {
+  const buttons = sections.map(({ type, name }) => ({
+    type: 2, custom_id: `${customId}:${type}`, label: name, style: type === selected ? 1 : 2,
+  }))
+  return [buttons.slice(0, 4), buttons.slice(4)].filter(row => row.length).map(components => ({ type: 1, components }))
 }
 
-export async function writeMarketPanel(market, { channelId, messageId, token, fetch = globalThis.fetch }) {
+function botHeaders(token, contact) {
+  const clientUrl = new URL(URL.canParse(contact) ? contact : `mailto:${contact}`).href
+  return { Authorization: `Bot ${token}`, 'User-Agent': `DiscordBot (${clientUrl}, 1.0)` }
+}
+
+export async function resolveMarketEmojiIds({ channelId, token, contact, emojiIdsJson, fetch = globalThis.fetch }) {
+  const configured = readEmojiIds(emojiIdsJson)
+  const hasMirror = configured.mirror || configured.mirrorofkalandra
+  const missing = marketEmojiNames.filter(name => !configured[name] && !(hasMirror && name.startsWith('mirror')))
+  if (!missing.length) return configured
+  const headers = botHeaders(token, contact)
+  try {
+    const channel = await requestJson(fetch, new URL(`${discordApi}/channels/${channelId}`), 'Discord (канал)', { headers })
+    if (!isDiscordId(channel?.guild_id)) return configured
+    const emojis = await requestJson(fetch, new URL(`${discordApi}/guilds/${channel.guild_id}/emojis`), 'Discord (эмодзи)', { headers })
+    if (!Array.isArray(emojis)) return configured
+    const found = emojis.filter(emoji => missing.includes(emoji?.name) && emoji.available !== false && isDiscordId(emoji.id))
+    return { ...Object.fromEntries(found.map(({ name, id }) => [name, id])), ...configured }
+  } catch (error) {
+    console.warn(`Discord · эмодзи сервера: ${error.message}`)
+    return configured
+  }
+}
+
+export async function writeMarketPanel(market, { channelId, messageId, token, contact, fetch = globalThis.fetch }) {
   if (!isDiscordId(channelId) || (messageId && !isDiscordId(messageId))) {
     throw new Error('Проверь ID канала и сообщения приложения Discord.')
   }
-  const url = new URL(`https://discord.com/api/v10/channels/${channelId}/messages`)
+  const url = new URL(`${discordApi}/channels/${channelId}/messages`)
   if (messageId) url.pathname += `/${messageId}`
   const card = { ...market.card, description: `${market.card.description}\n\n${market.checkedLine}` }
-  const payload = { content: '', embeds: [card], components: sectionMenu(market.sections, selectId), allowed_mentions: noMentions }
+  const payload = { content: '', embeds: [card], components: sectionButtons(market.sections, panelSectionId), allowed_mentions: noMentions }
   if (!messageId) Object.assign(payload, { nonce: `m:${channelId}`, enforce_nonce: true })
   const message = await requestJson(fetch, url, 'Discord-приложение', {
     method: messageId ? 'PATCH' : 'POST',
-    headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+    headers: { ...botHeaders(token, contact), 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
   if (!isDiscordId(message?.id)) throw new Error('Discord-приложение: ответ без ID сообщения.')
@@ -54,20 +77,25 @@ function marketInteraction(body, headers, { publicKey, channelId, messageId, mar
   }
   if (interaction?.type === 1) return { status: 200, body: { type: 1 } }
   const data = interaction?.data
-  const fromPanel = data?.custom_id === selectId && interaction.message?.id === messageId
-  const fromDetail = data?.custom_id === privateSelectId && (interaction.message?.flags & ephemeral) !== 0
+  const customId = typeof data?.custom_id === 'string' ? data.custom_id : ''
+  const [scope, buttonType] = customId.split(':')
+  // Previously opened private cards may still carry a select component.
+  const selected = data?.component_type === 2 ? buttonType
+    : data?.component_type === 3 && customId === scope && Array.isArray(data.values) && data.values.length === 1 ? data.values[0]
+    : undefined
+  const fromPanel = scope === panelSectionId && interaction.message?.id === messageId
+  const fromDetail = scope === privateSectionId && (interaction.message?.flags & ephemeral) !== 0
   if (interaction?.type !== 3 || (interaction.channel_id ?? interaction.channel?.id) !== channelId
-    || (!fromPanel && !fromDetail) || data.component_type !== 3
-    || !Array.isArray(data.values) || data.values.length !== 1) {
+    || (!fromPanel && !fromDetail) || typeof selected !== 'string') {
     return { status: 400, body: { error: 'Unknown interaction' } }
   }
-  const section = market?.sections.find(({ type }) => type === data.values[0])
+  const section = market?.sections.find(({ type }) => type === selected)
   if (!section) return { status: 200, body: { type: 4, data: {
     content: 'Котировки раздела пока недоступны. Попробуй чуть позже.', flags: ephemeral, allowed_mentions: noMentions,
   } } }
   const reply = {
     allowed_mentions: noMentions,
-    components: sectionMenu(market.sections, privateSelectId, section.type),
+    components: sectionButtons(market.sections, privateSectionId, section.type),
     embeds: [{
       title: `PoE 2 · ${section.name}`,
       color: market.card.color,
@@ -124,8 +152,10 @@ async function main(env, publish) {
   const historyPath = env.DISCORD_MARKET_HISTORY_PATH || '.tmp/discord-app-market-history.json'
   let market
   async function refresh() {
-    const next = await collectDiscordMarket({ contact: env.POE_NINJA_CONTACT, emojiIdsJson: env.DISCORD_EMOJI_IDS, historyPath })
-    const id = await writeMarketPanel(next, { token, channelId, messageId })
+    const contact = env.POE_NINJA_CONTACT
+    const emojiIds = await resolveMarketEmojiIds({ token, channelId, contact, emojiIdsJson: env.DISCORD_EMOJI_IDS })
+    const next = await collectDiscordMarket({ contact, emojiIdsJson: JSON.stringify(emojiIds), historyPath })
+    const id = await writeMarketPanel(next, { token, channelId, messageId, contact })
     market = next
     await savePublishedMarket(historyPath, next)
     return id
