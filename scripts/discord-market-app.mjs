@@ -1,6 +1,6 @@
 import { createPublicKey, verify } from 'node:crypto'
 import { createServer } from 'node:http'
-import { collectDiscordMarket, isDiscordId, marketEmojiNames, readEmojiIds, requestJson, savePublishedMarket } from './discord-currency-prices.mjs'
+import { collectDiscordMarket, fitMarketRows, isDiscordId, marketEmojiNames, readEmojiIds, requestJson, savePublishedMarket } from './discord-currency-prices.mjs'
 
 const panelSectionId = 'poe2-market-section'
 const privateSectionId = 'poe2-market-private-section'
@@ -15,7 +15,12 @@ function sectionButtons(sections, customId, selected) {
   const buttons = sections.map(({ type, name }) => ({
     type: 2, custom_id: `${customId}:${type}`, label: name, style: type === selected ? 1 : 2,
   }))
-  return [buttons.slice(0, 4), buttons.slice(4)].filter(row => row.length).map(components => ({ type: 1, components }))
+  const rowCount = Math.ceil(buttons.length / 5)
+  return Array.from({ length: rowCount }, (_, index) => {
+    const start = Math.ceil(index * buttons.length / rowCount)
+    const end = Math.ceil((index + 1) * buttons.length / rowCount)
+    return { type: 1, components: buttons.slice(start, end) }
+  })
 }
 
 function botHeaders(token, contact) {
@@ -93,13 +98,15 @@ function marketInteraction(body, headers, { publicKey, channelId, messageId, mar
   if (!section) return { status: 200, body: { type: 4, data: {
     content: 'Котировки раздела пока недоступны. Попробуй чуть позже.', flags: ephemeral, allowed_mentions: noMentions,
   } } }
+  const intro = [market.leagueLine, '', ...market.reference].join('\n')
+  const rows = fitMarketRows(section.rows, 4_096 - intro.length - market.checkedLine.length - 4)
   const reply = {
     allowed_mentions: noMentions,
     components: sectionButtons(market.sections, privateSectionId, section.type),
     embeds: [{
       title: `PoE 2 · ${section.name}`,
       color: market.card.color,
-      description: [market.leagueLine, '', ...market.reference, '', ...section.rows, '', market.checkedLine].join('\n'),
+      description: `${intro}\n\n${rows}\n\n${market.checkedLine}`,
     }],
   }
   return { status: 200, body: fromDetail ? { type: 7, data: reply } : { type: 4, data: { ...reply, flags: ephemeral } } }
