@@ -22,7 +22,14 @@ const categories = [
   ['Idols', 'Idols'],
   ['Runes', 'Runes'],
   ['SoulCores', 'Soul Cores'],
+  ['UncutGems', 'Uncut Gems'],
+  ['LineageSupportGems', 'Lineage Gems'],
+  ['Essences', 'Essences'],
+  ['Expedition', 'Expedition'],
+  ['Delirium', 'Liquid Emotions'],
+  ['Verisium', 'Verisium'],
 ]
+const sectionSize = 12
 const abyssOmens = new Set([
   'Omen of Abyssal Echoes', 'Omen of Light', 'Omen of Putrefaction',
   'Omen of Sinistral Necromancy', 'Omen of Dextral Necromancy',
@@ -166,7 +173,7 @@ function priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice,
     `${label('divine', 'Divine Orb')} · **${quote(exalted / divine, 'exalted')} · ${quote(chaos / divine, 'chaos')}**${currencyChange('divine')}`,
     `${label('chaos', 'Chaos Orb')} · **${quote(exalted / chaos, 'exalted')}**${currencyChange('chaos')}`,
   ]
-  const crafting = currencies.filter(([id]) => values.has(id)).sort(([a], [b]) => values.get(b) - values.get(a))
+  const crafting = currencies.filter(([id]) => values.has(id))
   const known = new Set([...referenceCurrencyIds, ...currencies.map(([id]) => id)])
   const extra = market.lines.flatMap(line => {
     const rawName = market.items.get(line.id)?.name
@@ -175,6 +182,7 @@ function priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice,
     return [{ id: line.id, name, price: line.primaryValue, volume: isPrice(line.volumePrimaryValue) ? line.volumePrimaryValue : 0 }]
   })
   const listed = [...crafting, ...rankItems(extra).map(item => [item.id, item.name])].slice(0, 12 - reference.length)
+    .sort(([a], [b]) => values.get(b) - values.get(a))
   const craftingRows = listed.map(([id, name]) => `${itemName(name)} · **${quotePrice(values.get(id))}**${currencyChange(id)}`)
   return { reference, rows: [
     '**Основные валюты**', ...reference,
@@ -182,11 +190,25 @@ function priceRows(market, { divine, chaos, exalted }, quote, label, quotePrice,
   ] }
 }
 
-function rankItems(entries) {
-  return [...entries].sort((a, b) => b.volume - a.volume || b.price - a.price)
+function descendingPrice(a, b) {
+  return b.price - a.price
 }
 
-function categorySections(markets, quotePrice, change) {
+function rankItems(entries) {
+  return [...entries].sort((a, b) => b.volume - a.volume || descendingPrice(a, b))
+}
+
+export function fitMarketRows(rows, characterLimit) {
+  const fitting = []
+  for (const row of rows) {
+    if (row.length > characterLimit) break
+    fitting.push(row)
+    characterLimit -= row.length + 1
+  }
+  return fitting.join('\n')
+}
+
+function categorySections(markets, quotePrice, change, previewBudget) {
   const abyss = markets.get('Abyss') ?? []
   const ritual = markets.get('Ritual') ?? []
   const isOmen = item => item.name.startsWith('Omen of ')
@@ -195,29 +217,27 @@ function categorySections(markets, quotePrice, change) {
     .map(item => [item.name, item]))
   const views = categories.map(([type, name]) => {
     const renderRows = items => {
-      const rows = items.map(item => `${itemName(item.name)} · **${quotePrice(item.price)}**${change(item.key)}`)
+      const rows = items.sort(descendingPrice).map(item => `${itemName(item.name)} · **${quotePrice(item.price)}**${change(item.key)}`)
       if (!markets.has(type)) rows.push('Котировки временно недоступны.')
       return rows.length ? rows : ['Нет котировок.']
     }
     if (type === 'Abyss') {
       const bones = rankItems(abyss.filter(item => !isOmen(item)))
       const omens = rankItems(abyssal.values())
-      const boneCount = Math.min(bones.length, Math.max(4, 8 - omens.length))
-      return { type, name, rows: renderRows([...bones.slice(0, boneCount), ...omens.slice(0, 8 - boneCount)]),
+      const boneCount = Math.min(bones.length, Math.max(sectionSize / 2, sectionSize - omens.length))
+      return { type, name, rows: renderRows([...bones.slice(0, boneCount), ...omens.slice(0, sectionSize - boneCount)]),
         preview: renderRows([...bones.slice(0, 3), ...omens.slice(0, 3)]) }
     }
     const items = rankItems(type === 'Ritual'
       ? ritual.filter(item => isOmen(item) && !abyssal.has(item.name))
       : markets.get(type) ?? [])
-    return { type, name, rows: renderRows(items.slice(0, 8)), preview: renderRows(items.slice(0, 3)) }
+    return { type, name, rows: renderRows(items.slice(0, sectionSize)), preview: renderRows(items.slice(0, 3)) }
   })
-  const previewFields = views.map(({ name, preview }) => {
-    const value = preview.reduce((text, row) => {
-      const next = text ? `${text}\n${row}` : row
-      return next.length <= 1_024 ? next : text
-    }, '')
-    return { name, value: value || 'Нет котировок.', inline: false }
-  })
+  const fieldNamesLength = views.reduce((length, view) => length + view.name.length, 0)
+  const fieldLimit = Math.min(1_024, Math.floor((previewBudget - fieldNamesLength) / views.length))
+  const previewFields = views.map(({ name, preview }) => ({
+    name, value: fitMarketRows(preview, fieldLimit) || 'Нет котировок.', inline: false,
+  }))
   return { sections: views.map(({ type, name, rows }) => ({ type, name, rows })), previewFields }
 }
 
@@ -333,8 +353,9 @@ async function marketCard(readSource, checkedAt, emojiIds, history) {
     thumbnail: { url: thumbnail },
     description: [leagueLine, '', ...rows].join('\n'),
   }
+  const previewBudget = 6_000 - card.title.length - card.description.length - checkedLine.length
   recent.push({ league: league.id, checkedAt, prices: Object.fromEntries(prices) })
-  return { card, ...categorySections(markets, quotePrice, change), recent, leagueLine, reference, checkedLine }
+  return { card, ...categorySections(markets, quotePrice, change, previewBudget), recent, leagueLine, reference, checkedLine }
 }
 
 export async function collectDiscordMarket({ contact, emojiIdsJson, historyPath, fetch = globalThis.fetch, now = Date.now }) {
